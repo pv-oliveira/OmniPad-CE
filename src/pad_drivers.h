@@ -24,6 +24,7 @@
 #define PADDRV_SHARE_END_26    (1u << 3)  /* Xbox Series: Share is bit 0 of the byte 26 from the report's end; it acts as the touchpad */
 #define PADDRV_SLOW_START      (1u << 4)  /* run its handshake on the reader thread: it can take 15 s */
 #define PADDRV_STICK_CAL       (1u << 5)  /* sticks short of full travel: learn rest and reach, see pad_stick_cal_apply */
+#define PADDRV_USB_IFACE1      (1u << 6)  /* claim USB interface 1, not 0: composite pad whose gamepad is the vendor interface (Switch 2) */
 
 /* What a parser returns for a packet it knows that carries no input, such as a link status packet:
  * not counted or logged as unparsed. 1 is input, 0 a packet it does not know. */
