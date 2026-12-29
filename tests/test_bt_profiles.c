@@ -39,6 +39,7 @@ static void test_profile_find_validatedPads_keepTheirProfile(void)
         { 0x045E, 0x0B13, "Xbox" },
         { 0x045E, 0x0B20, "Xbox" },
         { 0x057E, 0x2009, "Switch Pro" },
+        { 0x057E, 0x2069, "Switch 2 Pro" },
         { 0x057E, 0x2006, "Joy-Con" },
         { 0x057E, 0x2007, "Joy-Con" },
         { 0x2DC8, 0x6012, "8BitDo Ultimate 2" },
@@ -271,9 +272,43 @@ static void test_switch_parse_simpleReport_placesButtonsByPosition(void)
     }
 }
 
+/* The Switch 2 Pro over BLE: report 0x09 (REPORT_PRO). le.c prepends the 0x09
+ * report-id the notification itself does not carry, so the parse sees it here. */
+static void test_switch2_parse_report09_placesButtonsAndSticks(void)
+{
+    /* arrange */
+    const pad_profile *p = open_profile(0x057E, 0x2069);
+    unsigned char rep[12];
+    pad_state st;
+
+    memset(rep, 0, sizeof rep);
+    rep[0] = 0x09;
+    rep[3] = 0x01;                      /* B -> cross */
+    rep[4] = 0x08;                      /* Up on the d-pad */
+    rep[5] = 0x01;                      /* Home -> PS */
+    rep[6] = 0xF0; rep[7] = 0xFF;       /* left stick x = 0xFF0 -> 255 */
+    rep[8] = 0x80;                      /* left stick y near centre */
+
+    pad_state_reset(&st);
+
+    /* act */
+    int r = p->parse(g_ctx, rep, sizeof rep, &st);
+
+    /* assert */
+    CHECK(p && strcmp(p->name, "Switch 2 Pro") == 0, "057e:2069 is the Switch 2 Pro profile");
+    CHECK(r == PARSE_OK, "report 0x09 is read, got %d", r);
+    CHECK(st.buttons == (PAD_CROSS | PAD_UP | PAD_PS),
+          "B is cross, Up is up, Home is PS, got %#x", st.buttons);
+    CHECK(st.lx == 255, "left stick x at the top of its 12 bits reads 255, got %u", st.lx);
+
+    rep[0] = 0x30;
+    CHECK(p->parse(g_ctx, rep, sizeof rep, &st) == PARSE_NONE, "a report that is not 0x09 is not read");
+}
+
 int main(void)
 {
     test_switch_parse_simpleReport_placesButtonsByPosition();
+    test_switch2_parse_report09_placesButtonsAndSticks();
     test_profile_find_validatedPads_keepTheirProfile();
     test_xbox_parse_realFrames_readSticks();
     test_xbox_parse_seriesButtons_mapToDualSense();
