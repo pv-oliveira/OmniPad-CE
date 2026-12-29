@@ -83,6 +83,23 @@ enum {
 
 #define OUR_MTU             185
 
+/* Switch 2 Pro Controller over BLE: Nintendo's own GATT, not HOGP, and no SMP
+ * (the pad drops the link if pairing is attempted). Fixed handles, from
+ * ndeadly/switch2_controller_research, validated against the pad on a UB500.
+ * v1 reads input without pairing, so the pad must be put in pairing mode on
+ * every connection (no bonding, no reconnection yet). */
+#define S2_COMPANY_ID       0x0553  /* Nintendo, in the advert's manufacturer data (type 0xFF) */
+#define S2_VID              0x057E  /* VID in that manufacturer data */
+#define S2_PID              0x2069  /* PID: the Pro 2, not a Joy-Con 2 or the GameCube pad */
+#define S2_H_WRITE0005      0x0005  /* a write the init does first */
+#define S2_H_INPUT          0x000e  /* input report 0x09 notifications */
+#define S2_H_INPUT_CCCD     0x000f  /* its CCCD */
+#define S2_H_RATE_DESC      0x0010  /* "set report rate?" descriptor under the input */
+#define S2_H_CMD            0x0016  /* command write (rumble + command), no response */
+#define S2_H_RESP_CCCD      0x001f  /* CCCD of the command-response notify (handle 0x001e) */
+#define S2_CMD_PREFIX       33      /* 0x21 bytes: report-id + 16-byte L + 16-byte R rumble, all zero */
+#define T_S2_CMD            20      /* ms between init command writes (paces the burst for ACL credits) */
+
 #define T_LE_CONNECT     8000   /* LE Create Connection to Connection Complete */
 #define LE_BUSY_TRIES       3   /* asks again after a busy refusal (0x0c) ... */
 #define T_LE_REST        5000   /* ... then the pad is left alone this long */
@@ -276,13 +293,14 @@ static void start_encryption(host_t *h, link_t *l, const uint8_t ltk_lsb[16],
 
 static void le_create(host_t *h, link_t *l);
 
-static void le_connect(host_t *h, uint8_t type, const uint8_t *addr, db_rec *bond)
+static void le_connect(host_t *h, uint8_t type, const uint8_t *addr, db_rec *bond, int switch2)
 {
     link_t *l = link_new(h, addr);
 
     if (!l) return;
     l->le = 1;
     l->le_s.addr_type = type;
+    l->le_s.switch2 = switch2;
     if (bond) {
         l->le_s.bonded = 1;
         memcpy(l->le_s.id_addr, bond->addr, 6);
@@ -402,6 +420,26 @@ static int looks_like_gamepad(const uint8_t *d, int n)
     return appearance || (hid && named);
 }
 
+/* A Switch 2 Pro Controller: its advert carries Nintendo manufacturer data
+ * (AD type 0xFF, company id 0x0553). It is not an HOGP gamepad, so
+ * looks_like_gamepad() never matches it. */
+static int is_switch2_advert(const uint8_t *d, int n)
+{
+    int i = 0;
+    while (i + 1 < n) {
+        int len = d[i];
+        if (len == 0 || i + 1 + len > n) break;
+        /* Manufacturer data: company id (0x0553), then 3 bytes, the VID at
+         * offset +7 and the PID at +9 (ndeadly's research, matching the bleak
+         * dump). Match the Pro 2 exactly: the company id alone also covers the
+         * Joy-Con 2 and the Switch 2 GameCube pad, which this must not grab. */
+        if (d[i + 1] == 0xFF && len >= 10 && le16(d + i + 2) == S2_COMPANY_ID &&
+            le16(d + i + 7) == S2_VID && le16(d + i + 9) == S2_PID) return 1;
+        i += 1 + len;
+    }
+    return 0;
+}
+
 static void on_advert(host_t *h, const uint8_t *r, int n)
 {
     uint8_t evtype, type, dlen;
@@ -426,10 +464,13 @@ static void on_advert(host_t *h, const uint8_t *r, int n)
         for (i = 0; i < HOST_MAX_PADS; i++)
             if (h->links[i].used && h->links[i].le &&
                 memcmp(link_id_addr(&h->links[i]), bond->addr, 6) == 0) return;
-        le_connect(h, type, addr, bond);
-    } else if (now_ms() < h->pair_until && looks_like_gamepad(data, dlen)) {
-        log_line("found LE gamepad %s", addr_str(addr));
-        le_connect(h, type, addr, NULL);
+        le_connect(h, type, addr, bond, 0);
+    } else if (now_ms() < h->pair_until) {
+        int s2 = is_switch2_advert(data, dlen);
+        if (s2 || looks_like_gamepad(data, dlen)) {
+            log_line("found LE %s %s", s2 ? "Switch 2 pad" : "gamepad", addr_str(addr));
+            le_connect(h, type, addr, NULL, s2);
+        }
     }
 }
 
@@ -1173,6 +1214,130 @@ static void chars_done(host_t *h, link_t *l)
     gatt_go(h, l, G_DESCS);
 }
 
+/* ---- Switch 2 Pro Controller (BLE), no SMP --------------------------------- */
+
+/* The pad's init, as validated on the PC, minus the 0x15 pairing subcommands
+ * (those are only for bonding and wake, not for input). Each command is written
+ * to S2_H_CMD after S2_CMD_PREFIX zero bytes. Same family as the USB init. */
+static const struct { uint8_t len; uint8_t data[29]; } s2_init[] = {
+    {  8, { 0x07,0x91,0x01,0x01,0x00,0x00,0x00,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x40,0x7e,0x00,0x00,0x00,0x30,0x01,0x00 } },
+    {  8, { 0x16,0x91,0x01,0x01,0x00,0x00,0x00,0x00 } },
+    { 12, { 0x0a,0x91,0x01,0x02,0x00,0x04,0x00,0x00,0x03,0x00,0x00,0x00 } },
+    { 16, { 0x09,0x91,0x01,0x07,0x00,0x08,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
+    { 12, { 0x0c,0x91,0x01,0x02,0x00,0x04,0x00,0x00,0x2f,0x00,0x00,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x40,0x7e,0x00,0x00,0x80,0x30,0x01,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x40,0x7e,0x00,0x00,0xc0,0x30,0x01,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x40,0x7e,0x00,0x00,0x40,0xc0,0x1f,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x10,0x7e,0x00,0x00,0x40,0x30,0x01,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x18,0x7e,0x00,0x00,0x00,0x31,0x01,0x00 } },
+    {  8, { 0x11,0x91,0x01,0x03,0x00,0x00,0x00,0x00 } },
+    { 16, { 0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x20,0x7e,0x00,0x00,0x60,0x30,0x01,0x00 } },
+    { 28, { 0x0a,0x91,0x01,0x08,0x00,0x14,0x00,0x00,0x01,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+            0xff,0x35,0x00,0x46,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 } },
+    { 12, { 0x0c,0x91,0x01,0x04,0x00,0x04,0x00,0x00,0x2f,0x00,0x00,0x00 } },
+};
+
+enum { S2_MTU, S2_W0005, S2_RESP_CCCD, S2_CMDS, S2_RATE, S2_INPUT_CCCD, S2_READY };
+
+/* One init command to S2_H_CMD: the prefix, then the command. No response.
+ * Returns 0 if the controller had no buffer free and the frame was dropped. */
+static int s2_write_cmd(host_t *h, link_t *l, const uint8_t *cmd, int clen)
+{
+    uint8_t q[3 + S2_CMD_PREFIX + 29];
+
+    q[0] = 0x52;                                /* ATT Write Command */
+    put16(q + 1, S2_H_CMD);
+    memset(q + 3, 0, S2_CMD_PREFIX);
+    memcpy(q + 3 + S2_CMD_PREFIX, cmd, (size_t)clen);
+    return l2_send(h, l, CID_ATT, q, 3 + S2_CMD_PREFIX + clen);
+}
+
+/* A short write request to a fixed handle (CCCD enable, the setup writes); its
+ * response drives the next step in s2_on_response. `val` is sent little-endian. */
+static void s2_write_req(host_t *h, link_t *l, uint16_t handle, uint16_t val)
+{
+    uint8_t q[5];
+
+    q[0] = 0x12;                                /* ATT Write Request */
+    put16(q + 1, handle);
+    put16(q + 3, val);
+    att_send(h, l, q, 5);
+}
+
+/* Drives the fixed-handle init one step at a time, from le_step, until ready.
+ * ponytail: no keep-alive once ready (le.c keep_alive needs discovered chars);
+ * a very long idle session could drop like the Xbox did (issue 14) — add if it
+ * shows up on the console. */
+static void s2_step(host_t *h, link_t *l, long now)
+{
+    le_link *e = &l->le_s;
+
+    if (e->req_len) {                           /* a request is outstanding */
+        if (now - e->t_req > T_ATT_RESEND) {
+            if (e->req_tries >= ATT_TRIES) { link_disconnect(h, l, "switch2 init not answered"); return; }
+            att_send(h, l, e->req, e->req_len); /* resend, its answer was lost */
+        }
+        return;
+    }
+
+    switch (e->s2_step) {
+    case S2_MTU: {
+        uint8_t q[3];
+        q[0] = 0x02;                            /* Exchange MTU: the init writes exceed 23 bytes */
+        put16(q + 1, OUR_MTU);
+        att_send(h, l, q, 3);
+        break;
+    }
+    case S2_W0005:
+        s2_write_req(h, l, S2_H_WRITE0005, 0x0001);     /* 01 00 */
+        break;
+    case S2_RESP_CCCD:
+        s2_write_req(h, l, S2_H_RESP_CCCD, 0x0001);     /* command-response notify on */
+        break;
+    case S2_CMDS:
+        if (now - e->t_s2 < T_S2_CMD) break;            /* pace the burst */
+        if (!s2_write_cmd(h, l, s2_init[e->s2_cmd].data, s2_init[e->s2_cmd].len))
+            break;                                      /* no ACL buffer free: retry next tick */
+        e->t_s2 = now;
+        if (++e->s2_cmd >= (int)(sizeof s2_init / sizeof s2_init[0])) e->s2_step = S2_RATE;
+        break;
+    case S2_RATE:
+        s2_write_req(h, l, S2_H_RATE_DESC, 0x0085);     /* 85 00 */
+        break;
+    case S2_INPUT_CCCD:
+        s2_write_req(h, l, S2_H_INPUT_CCCD, 0x0001);    /* input notify on, last */
+        break;
+    case S2_READY:
+        l->vid = S2_VID;
+        l->pid = S2_PID;
+        l->ids_known = 1;
+        l->prof = profile_find(l->vid, l->pid);
+        if (!l->prof) { link_disconnect(h, l, "no switch2 profile"); return; }
+        e->gatt = G_DONE;
+        link_ready(h, l);
+        log_line("le pad %s: Switch 2 Pro ready (no pairing), %d init commands sent",
+                 addr_str(l->addr), (int)(sizeof s2_init / sizeof s2_init[0]));
+        break;
+    }
+}
+
+/* A write/MTU response arrived during the init: take the next step. The command
+ * burst (S2_CMDS) uses Write Commands, which get no response. */
+static void s2_on_response(host_t *h, link_t *l, int err)
+{
+    le_link *e = &l->le_s;
+
+    if (e->s2_step == S2_CMDS) return;          /* not driven by responses */
+    if (err && e->s2_step != S2_W0005 && e->s2_step != S2_RATE) {
+        /* MTU and the CCCDs are required; the two plain writes may be refused. */
+        link_disconnect(h, l, "switch2 init refused");
+        return;
+    }
+    e->s2_step++;
+    e->t_s2 = now_ms();
+}
+
 /* A response to our pending request. */
 static void on_att_response(host_t *h, link_t *l, const uint8_t *d, int n)
 {
@@ -1184,6 +1349,15 @@ static void on_att_response(host_t *h, link_t *l, const uint8_t *d, int n)
     e->req_len = 0;                                 /* answered */
     if (err) log_line("le pad %s: request %#04x on handle %#06x refused (error %#04x), step %d",  /* OmniPad */
                       addr_str(l->addr), d[1], le16(d + 2), d[4], e->gatt);
+
+    if (e->switch2) {
+        if (e->s2_step == S2_MTU && !err && n >= 3) {
+            unsigned m = le16(d + 1);
+            e->mtu = (uint16_t)(m < OUR_MTU ? (m < 23 ? 23 : m) : OUR_MTU);
+        }
+        s2_on_response(h, l, err);
+        return;
+    }
 
     switch (e->gatt) {
     case G_MTU:
@@ -1369,6 +1543,17 @@ static void on_att(host_t *h, link_t *l, const uint8_t *d, int n)
             e->notes_logged++;
             log_line("le pad %s: notification on %#06x: %s(len %d)", addr_str(l->addr), hd, hex, n - 3);
         }
+        if (e->switch2) {       /* no discovered characteristics: the input handle is fixed */
+            if (hd == S2_H_INPUT && n - 3 >= 11) {
+                uint8_t rep[1 + 64];
+                int rl = n - 3;
+                if (rl > (int)sizeof rep - 1) rl = (int)sizeof rep - 1;
+                rep[0] = 0x09;  /* report 0x09 over BLE has no report-id byte; the parser wants one */
+                memcpy(rep + 1, d + 3, (size_t)rl);
+                link_input(h, l, rep, rl + 1);
+            }
+            return;
+        }
         for (i = 0; i < e->nch; i++) {
             const gatt_char *c = &e->ch[i];
             uint8_t rep[256];
@@ -1512,6 +1697,12 @@ void le_step(host_t *h, link_t *l, long now)
     if (l->disconnecting) return;
     if (!l->ready && now - l->t_conn > T_SETUP) {
         link_disconnect(h, l, "setup did not finish");
+        return;
+    }
+
+    /* The Switch 2 Pro skips SMP entirely: straight to its fixed-handle init. */
+    if (e->switch2) {
+        if (!l->ready) s2_step(h, l, now);
         return;
     }
 

@@ -205,6 +205,12 @@ typedef struct {
     uint16_t map_handle;
     uint8_t map[1024];
     int map_len;
+
+    /* Switch 2 Pro Controller: Nintendo's own GATT, no SMP, fixed handles. */
+    int switch2;                    /* this is a Switch 2 Pro, set at connect */
+    int s2_step;                    /* S2_* init step */
+    int s2_cmd;                     /* index into the init command table */
+    long t_s2;                      /* paces the init command burst */
 } le_link;
 
 typedef struct {

@@ -1099,6 +1099,52 @@ static int u2_output(void *ctx, const pad_output *o, uint8_t *b, int max)
     return 5;
 }
 
+/* ---- Switch 2 Pro Controller (BLE) ------------------------------------------
+ * Report 0x09 (REPORT_PRO) over GATT notifications. Same button and stick
+ * layout as the USB driver (src/usb_controllers.c, CTRL_NINTENDO_SWITCH2); the
+ * BLE notification carries no report-id byte, so le.c prepends 0x09 before this
+ * runs. The init (fixed-handle GATT writes, no pairing) is driven in le.c.
+ * ponytail: the button mapping mirrors usb_controllers.c (keep the two in
+ * step); the sticks reuse switch_sticks, like the Switch Pro. */
+static const uint16_t switch2_ids[][2] = {
+    { 0x057E, 0x2069 },     /* Switch 2 Pro Controller */
+};
+
+static int switch2_parse(void *ctx, const uint8_t *r, int n, pad_state *st)
+{
+    if (n < 12 || r[0] != 0x09) return PARSE_NONE;
+    pad_state_reset(st);
+
+    uint8_t b3 = r[3], b4 = r[4], b5 = r[5];
+
+    if (b3 & 0x01) st->buttons |= PAD_CROSS;     /* B (bottom) */
+    if (b3 & 0x02) st->buttons |= PAD_CIRCLE;    /* A (right) */
+    if (b3 & 0x04) st->buttons |= PAD_SQUARE;    /* Y (left) */
+    if (b3 & 0x08) st->buttons |= PAD_TRIANGLE;  /* X (top) */
+    if (b3 & 0x10) st->buttons |= PAD_R1;        /* R */
+    if (b3 & 0x20) { st->buttons |= PAD_R2; st->r2 = 255; }  /* ZR */
+    if (b3 & 0x40) st->buttons |= PAD_OPTIONS;   /* + */
+    if (b3 & 0x80) st->buttons |= PAD_R3;
+
+    if (b4 & 0x01) st->buttons |= PAD_DOWN;
+    if (b4 & 0x02) st->buttons |= PAD_RIGHT;
+    if (b4 & 0x04) st->buttons |= PAD_LEFT;
+    if (b4 & 0x08) st->buttons |= PAD_UP;
+    if (b4 & 0x10) st->buttons |= PAD_L1;        /* L */
+    if (b4 & 0x20) { st->buttons |= PAD_L2; st->l2 = 255; }  /* ZL */
+    if (b4 & 0x40) st->buttons |= PAD_CREATE;    /* - */
+    if (b4 & 0x80) st->buttons |= PAD_L3;
+
+    if (b5 & 0x01) st->buttons |= PAD_PS;        /* Home */
+    if (b5 & 0x02) st->buttons |= PAD_TOUCHPAD;  /* Capture */
+    /* b5 0x04 GR, 0x08 GL, 0x10 C: no DualSense equivalent, left unmapped */
+
+    /* Same 12-bit packing as the Switch Pro; reuse its stick handling (rest
+     * calibration, full-range scaling, Y inverted) so the two feel the same. */
+    switch_sticks(ctx, r + 6, r + 9, st);
+    return PARSE_OK;
+}
+
 /* ---- the table --------------------------------------------------------- */
 
 #define IDS(t) t, (int)(sizeof t / sizeof t[0])
@@ -1108,6 +1154,7 @@ static const pad_profile k_profiles[] = {
     { "DualSense",   IDS(ds5_ids),    ds5_parse,    ds5_output,  ds5_init,    1, 0, NULL, 0, NULL, NULL },
     { "Xbox",        IDS(xbox_ids),   xbox_parse,   xbox_output, NULL,        0, 0, xbox_setup, 0, NULL, NULL },
     { "Switch Pro",  IDS(switch_ids), switch_parse, NULL,        switch_init, 1, 0, NULL, 0, NULL, NULL },
+    { "Switch 2 Pro", IDS(switch2_ids), switch2_parse, NULL,     NULL,        0, 0, NULL, 0, NULL, NULL },
     { "Joy-Con",     IDS(joycon_ids), joycon_parse, NULL,        joycon_init, 1, 0, joycon_setup, 0, NULL, NULL },
     { "Wii",         IDS(wii_ids),    wii_parse,    NULL,        wii_init,    1, 0, NULL, 0, NULL, NULL },
     { "8BitDo Ultimate 2", IDS(u2_ids), u2_parse,   u2_output,   NULL,        0, 0, u2_setup, 0,
