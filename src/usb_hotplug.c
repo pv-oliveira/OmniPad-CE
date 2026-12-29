@@ -51,6 +51,8 @@ typedef struct {
     uint32_t              fs_len[4];
     uint8_t               rx_buf[64];
     uint8_t               tx_buf[64];
+    uint8_t               rx2_buf[64];  /* 3rd EP: Switch 2 command-reply drain (vendor bulk IN) */
+    int                   s2_reply_ep;  /* FS index of that EP, 0 if not open */
     int                   in_pending;   /* an IN transfer is queued in the kernel */
     int                   in_done;      /* it completed while send_packet was polling */
 #else
@@ -69,7 +71,7 @@ static uint32_t s_last_seen[6][21] = {{0}};
 
 #ifdef __PROSPERO__
 
-static void find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_addr)
+static void find_usb_endpoints(int fd, int gip, int iface, uint8_t *in_addr, uint8_t *out_addr)
 {
     *in_addr = 0;
     *out_addr = 0;
@@ -86,14 +88,21 @@ static void find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_a
     uint8_t ins[8], outs[8];
     int in_cnt = 0, out_cnt = 0;
     int offset = 0;
+    int cur_iface = -1;
     while (offset + 2 <= len) {
         int entry = raw[offset];
         if (entry < 2 || offset + entry > len) break;
         uint8_t bDescriptorType = raw[offset + 1];
-        if (bDescriptorType == 0x05 && entry >= 5) { /* Endpoint descriptor */
+        if (bDescriptorType == 0x04 && entry >= 3) { /* Interface descriptor */
+            cur_iface = raw[offset + 2];              /* bInterfaceNumber */
+        } else if (bDescriptorType == 0x05 && entry >= 5) { /* Endpoint descriptor */
             uint8_t ep_addr = raw[offset + 2];
             uint8_t ep_attr = raw[offset + 3] & 0x03;
-            if (ep_attr == 0x03 || ep_attr == 0x02) { /* Interrupt or Bulk */
+            /* iface 0: collect across the whole device (unchanged behaviour). iface > 0: only that
+             * interface's endpoints, so a composite pad whose gamepad is interface 1 (Switch 2) is
+             * not handed interface 0's endpoints. */
+            int want_iface = (iface == 0) || (cur_iface == iface);
+            if (want_iface && (ep_attr == 0x03 || ep_attr == 0x02)) { /* Interrupt or Bulk */
                 if ((ep_addr & 0x80) && in_cnt < 8) ins[in_cnt++] = ep_addr;
                 else if (!(ep_addr & 0x80) && out_cnt < 8) outs[out_cnt++] = ep_addr;
             }
@@ -130,8 +139,18 @@ static void find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_a
 
 static int usb_fs_setup_device(usb_slot_device_t *sdev)
 {
-    int iface = 0;
+    /* The Switch 2 Pro is a composite device with a split role across interfaces: the vendor
+     * interface (1) takes the command/init sequence on its bulk OUT 0x02 and replies on bulk IN
+     * 0x82, while the input reports (report 0x09) stream on the HID interface (0) interrupt IN
+     * 0x81 — exactly how SDL drives it (bulk only for commands, SDL_hid_read for input). So it
+     * needs both interfaces claimed and a third FS endpoint (0x82) to drain command replies. */
+    int switch2 = (sdev->type == CTRL_NINTENDO_SWITCH2);
+    int iface = (sdev->drv && (sdev->drv->flags & PADDRV_USB_IFACE1)) ? 1 : 0;
     ioctl(sdev->fd, USB_CLAIM_INTERFACE, &iface);
+    if (switch2) {
+        int iface0 = 0;
+        ioctl(sdev->fd, USB_CLAIM_INTERFACE, &iface0);
+    }
 
     int config = 0;
     if (ioctl(sdev->fd, USB_GET_CONFIG, &config) == 0 && (config & 0xff) == 0xff) {
@@ -141,8 +160,12 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
 
     uint8_t in_addr = 0, out_addr = 0;
     int gip = (sdev->drv->flags & PADDRV_GIP) != 0;
-    find_usb_endpoints(sdev->fd, gip, &in_addr, &out_addr);
+    find_usb_endpoints(sdev->fd, gip, iface, &in_addr, &out_addr);
 
+    if (switch2) {
+        in_addr = 0x81;   /* HID interrupt IN on interface 0 carries the input reports */
+        out_addr = 0x02;  /* vendor bulk OUT on interface 1 takes the commands */
+    }
     if (in_addr == 0) {
         in_addr = gip ? 0x82 : 0x81;
     }
@@ -154,7 +177,7 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     memset(sdev->endpoints, 0, sizeof(sdev->endpoints));
     memset(&init, 0, sizeof(init));
     init.pEndpoints = sdev->endpoints;
-    init.ep_index_max = 2;
+    init.ep_index_max = switch2 ? 3 : 2;
 
     if (ioctl(sdev->fd, USB_FS_INIT, &init) != 0) {
         if (errno != ENOTTY && errno != ENXIO && errno != EIO && errno != EBADF) {
@@ -217,9 +240,32 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     sdev->endpoints[1].nFrames = 1;
     sdev->endpoints[1].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
 
+    int s2_reply_ep = 0;  /* 0 = none; else the FS index of the Switch 2 command-reply IN (0x82) */
+    if (switch2) {
+        struct usb_fs_open open_rep;
+        memset(&open_rep, 0, sizeof(open_rep));
+        open_rep.max_bufsize = 64;
+        open_rep.max_frames = 1;
+        open_rep.ep_index = 2;
+        open_rep.ep_no = 0x82;
+        if (ioctl(sdev->fd, USB_FS_OPEN, &open_rep) == 0) {
+            s2_reply_ep = 2;
+            sdev->fs_frame[2] = sdev->rx2_buf;
+            sdev->fs_len[2] = sizeof(sdev->rx2_buf);
+            sdev->endpoints[2].ppBuffer = &sdev->fs_frame[2];
+            sdev->endpoints[2].pLength = &sdev->fs_len[2];
+            sdev->endpoints[2].nFrames = 1;
+            sdev->endpoints[2].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
+        } else {
+            log_line("usb_hotplug: Switch 2 reply EP 0x82 open failed (%s) — init replies won't drain",
+                     strerror(errno));
+        }
+    }
+    sdev->s2_reply_ep = s2_reply_ep;
+
     sdev->use_fs = 1;
-    log_line("usb_hotplug: %s claimed via USB_FS (IN=0x%02x, OUT=0x%02x)",
-             sdev->name, in_addr, out_addr);
+    log_line("usb_hotplug: %s claimed via USB_FS (IN=0x%02x, OUT=0x%02x%s)",
+             sdev->name, in_addr, out_addr, switch2 ? ", reply=0x82" : "");
     return 1;
 }
 
@@ -279,6 +325,35 @@ static int usb_fs_recv_packet(usb_slot_device_t *dev, uint8_t *buffer, uint32_t 
         wait.tv_sec = 0;
         wait.tv_usec = 4000;
         select(dev->fd + 1, &rset, &wset, NULL, &wait);
+    }
+    return 0;
+}
+
+/* One-shot read of a specific FS endpoint index into its own wired buffer, used to drain the
+ * Switch 2 command replies on the vendor bulk IN during init. Kept separate from
+ * usb_fs_recv_packet (which owns the input endpoint and its persistent queue). Returns bytes
+ * read, 0 on timeout, -1 on error. */
+static int usb_fs_drain_ep(usb_slot_device_t *dev, int ep_index, int timeout_ms)
+{
+    if (!dev->use_fs || ep_index <= 0) return -1;
+    dev->fs_len[ep_index] = 64;
+    dev->endpoints[ep_index].timeout = (uint16_t)timeout_ms;
+
+    struct usb_fs_start start;
+    memset(&start, 0, sizeof(start));
+    start.ep_index = ep_index;
+    if (ioctl(dev->fd, USB_FS_START, &start) != 0 && errno != EBUSY) return -1;
+
+    int spins = timeout_ms / 4 + 1;
+    while (spins-- > 0) {
+        struct usb_fs_complete complete;
+        memset(&complete, 0, sizeof(complete));
+        if (ioctl(dev->fd, USB_FS_COMPLETE, &complete) == 0) {
+            if (complete.ep_index != ep_index) continue;
+            return (int)dev->fs_len[ep_index];
+        }
+        if (errno != EBUSY && errno != ETIMEDOUT && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        usleep(4000);
     }
     return 0;
 }
@@ -426,6 +501,45 @@ static void *usb_reader_worker(void *arg)
         usleep(20000);
         int r3 = usb_fs_send_packet(dev, full_reports, sizeof(full_reports), 80);
         log_line("usb_hotplug: Switch handshake sent on OUT for slot %d -> %d %d %d", dev->slot, r1, r2, r3);
+    }
+    if (dev->use_fs && dev->has_out && dev->type == CTRL_NINTENDO_SWITCH2) {
+        /* Switch 2 Pro over its vendor bulk interface: the command/init sequence from SDL's
+         * SDL_hidapi_switch2.c. The pad streams nothing until it is told to; set_report_format
+         * selects REPORT_PRO (0x09) and the last command starts output. Each command's length is
+         * byte[5] + 8, as SendBulkData sends it. The vendor interface is a strict request/response
+         * pipe: each command puts one reply on bulk IN (0x82) and won't accept the next until that
+         * reply is read, so we drain 0x82 after every send (SDL calls RecvBulkData likewise). Input
+         * reports then stream on the HID IN 0x81, read by the loop below — NOT on this bulk pipe.
+         * (Flash-read stick calibration is skipped: PADDRV_STICK_CAL learns it.) */
+        static const uint8_t s2_07[]    = {0x07,0x91,0x00,0x01,0x00,0x00,0x00,0x00};
+        static const uint8_t s2_feat1[] = {0x0c,0x91,0x00,0x02,0x00,0x04,0x00,0x00,0x27,0x00,0x00,0x00};
+        static const uint8_t s2_11[]    = {0x11,0x91,0x00,0x01,0x00,0x00,0x00,0x00};
+        static const uint8_t s2_rumble[]= {0x0a,0x91,0x00,0x08,0x00,0x14,0x00,0x00,0x01,0xff,0xff,0xff,
+                                            0xff,0xff,0xff,0xff,0xff,0x35,0x00,0x46,0x00,0x00,0x00,0x00,
+                                            0x00,0x00,0x00,0x00};
+        static const uint8_t s2_feat2[] = {0x0c,0x91,0x00,0x04,0x00,0x04,0x00,0x00,0x27,0x00,0x00,0x00};
+        static const uint8_t s2_0c[]    = {0x01,0x91,0x00,0x0c,0x00,0x00,0x00,0x00};
+        static const uint8_t s2_rmen[]  = {0x01,0x91,0x00,0x01,0x00,0x00,0x00,0x00};
+        static const uint8_t s2_grip[]  = {0x08,0x91,0x00,0x02,0x00,0x04,0x00,0x00,0x01,0x00,0x00,0x00};
+        static const uint8_t s2_fmt[]   = {0x03,0x91,0x00,0x0a,0x00,0x04,0x00,0x00,0x09,0x00,0x00,0x00};
+        static const uint8_t s2_start[] = {0x03,0x91,0x00,0x0d,0x00,0x08,0x00,0x00,0x01,0x00,0xff,0xff,
+                                            0xff,0xff,0xff,0xff};
+        static const struct { const uint8_t *d; uint32_t n; } s2_init[] = {
+            {s2_07, sizeof s2_07}, {s2_feat1, sizeof s2_feat1}, {s2_11, sizeof s2_11},
+            {s2_rumble, sizeof s2_rumble}, {s2_feat2, sizeof s2_feat2}, {s2_0c, sizeof s2_0c},
+            {s2_rmen, sizeof s2_rmen}, {s2_grip, sizeof s2_grip}, {s2_fmt, sizeof s2_fmt},
+            {s2_start, sizeof s2_start},
+        };
+        size_t s2_n = sizeof s2_init / sizeof s2_init[0];
+        int s2_sent = 0, s2_replies = 0;
+        for (size_t i = 0; i < s2_n; i++) {
+            int r = usb_fs_send_packet(dev, s2_init[i].d, s2_init[i].n, 80);
+            int rr = usb_fs_drain_ep(dev, dev->s2_reply_ep, 60);
+            if (r >= 0) s2_sent++;
+            if (rr > 0) s2_replies++;
+        }
+        log_line("usb_hotplug: Switch 2 Pro init on slot %d: %d/%zu sent, %d replies",
+                 dev->slot, s2_sent, s2_n, s2_replies);
     }
     if (dev->use_fs && dev->has_out && (dev->drv->flags & PADDRV_XINPUT_LED_OUT)) {
         /* XInput hosts set the player LED on the interrupt OUT endpoint right after

@@ -4,7 +4,7 @@
 #define ANYPAD_NAME             "OmniPad CE"
 /* Test builds pass their own label and number (make -f tools/ps5.mk VERSION=... BUILD_NUM=...) */
 #ifndef ANYPAD_VERSION
-#define ANYPAD_VERSION          "1.7.7"
+#define ANYPAD_VERSION          "1.7.8"
 #endif
 #ifndef ANYPAD_BUILD
 #define ANYPAD_BUILD            123

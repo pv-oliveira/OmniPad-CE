@@ -56,6 +56,7 @@ static const expect_t k_expect[] = {
     { 0x0f0d, 0x0055, 0, "Horipad 4 FPS (USB)",            CTRL_SONY_DS4,    CONN_USB_WIRED,      0,     0, 0 },
     { 0x0f0d, 0x0066, 0, "Horipad 4 FPS Plus (USB)",       CTRL_SONY_DS4,    CONN_USB_WIRED,      0,     0, 0 },
     { 0x057e, 0x2009, 0, "Nintendo Switch Pro (USB)",      CTRL_NINTENDO_SWITCH_PRO, CONN_USB_WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL, 0 },
+    { 0x057e, 0x2069, 0, "Nintendo Switch 2 Pro (USB)",    CTRL_NINTENDO_SWITCH2, CONN_USB_WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL | PADDRV_USB_IFACE1, 0 },
     { 0x0738, 0x8838, 0, "Mad Catz FightStick TE (PS3)",   CTRL_GENERIC_HID, CONN_USB_WIRED,      0,     0, 0 },
     { 0x0738, 0x1234, 0, "Generic USB HID Gamepad",        CTRL_GENERIC_HID, CONN_USB_WIRED,      0,     0, 0 },
     { 0x2dc8, 0x3012, 0, "8BitDo Adapter/Pad (USB)",       CTRL_8BITDO_ADAPTER, CONN_USB_DONGLE_24G, 60000, 0, 0 },
@@ -850,6 +851,79 @@ static void test_switchPro_handshakeReply_isStatus(void)
           input, st.buttons, st.lx, st.ly, st.rx, st.ry);
 }
 
+/* Switch 2 Pro Controller report 0x09 (REPORT_PRO), built from the SDL layout. Stick bytes
+ * 00 08 80 00 08 80 are both sticks centred (12-bit 0x800 -> 128). */
+static int parse_switch2(const char *hex, pad_state_t *st)
+{
+    uint8_t buf[64];
+    size_t len = parse_hex(hex, buf, sizeof(buf));
+    pad_state_neutral(st);
+    return pad_driver_parse(pad_driver_lookup(0x057e, 0x2069), buf, len, st);
+}
+
+static void test_switch2_pro_usb(void)
+{
+    printf("Switch 2 Pro (USB)...\n");
+    pad_state_t st;
+
+    int neutral = parse_switch2("09 00 00 00 00 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(neutral == 1 && st.buttons == 0 && st.lx == 128 && st.ly == 128 && st.rx == 128 &&
+          st.ry == 128 && st.l2 == 0 && st.r2 == 0,
+          "neutral: p=%d b=0x%08x %d,%d %d,%d l2=%d r2=%d",
+          neutral, st.buttons, st.lx, st.ly, st.rx, st.ry, st.l2, st.r2);
+
+    parse_switch2("09 00 00 01 00 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_BTN_CROSS, "B maps to Cross, got 0x%08x", st.buttons);
+
+    parse_switch2("09 00 00 08 08 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == (PAD_BTN_TRIANGLE | PAD_DPAD_UP), "X + d-pad up, got 0x%08x", st.buttons);
+
+    parse_switch2("09 00 00 d0 d0 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == (PAD_BTN_R1 | PAD_BTN_OPTIONS | PAD_BTN_R3 | PAD_BTN_L1 | PAD_BTN_SHARE | PAD_BTN_L3),
+          "shoulders / +,- / stick clicks, got 0x%08x", st.buttons);
+
+    parse_switch2("09 00 00 20 20 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == (PAD_BTN_R2 | PAD_BTN_L2) && st.l2 == 255 && st.r2 == 255,
+          "ZL/ZR as triggers, got 0x%08x l2=%d r2=%d", st.buttons, st.l2, st.r2);
+
+    parse_switch2("09 00 00 00 00 03 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == (PAD_BTN_PS | PAD_BTN_TOUCHPAD), "Home + Capture, got 0x%08x", st.buttons);
+
+    parse_switch2("09 00 00 00 00 00 00 02 80 00 08 80 00 00", &st);
+    CHECK(st.lx == 32 && st.ly == 128 && st.rx == 128 && st.ry == 128,
+          "left stick deflection, got %d,%d %d,%d", st.lx, st.ly, st.rx, st.ry);
+
+    /* Each face/d-pad bit isolated, so a swapped or dropped bit fails here and not only in a
+     * combined mask (where L1<->R1 or two d-pad bits could trade places unnoticed). */
+    parse_switch2("09 00 00 02 00 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_BTN_CIRCLE, "A maps to Circle, got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 04 00 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_BTN_SQUARE, "Y maps to Square, got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 10 00 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_BTN_R1, "R maps to R1 (not L1), got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 00 10 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_BTN_L1, "L maps to L1 (not R1), got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 00 01 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_DPAD_DOWN, "d-pad down, got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 00 02 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_DPAD_RIGHT, "d-pad right, got 0x%08x", st.buttons);
+    parse_switch2("09 00 00 00 04 00 00 08 80 00 08 80 00 00", &st);
+    CHECK(st.buttons == PAD_DPAD_LEFT, "d-pad left, got 0x%08x", st.buttons);
+
+    /* Right stick X alone: pins the [9..11] decode and keeps it independent of the left stick. */
+    parse_switch2("09 00 00 00 00 00 00 08 80 00 02 80 00 00", &st);
+    CHECK(st.lx == 128 && st.ly == 128 && st.rx == 32 && st.ry == 128,
+          "right stick X deflection, got %d,%d %d,%d", st.lx, st.ly, st.rx, st.ry);
+
+    /* Left stick Y off-centre: catches a dropped Y inversion (would read 64 instead of 191). */
+    parse_switch2("09 00 00 00 00 00 00 08 40 00 08 80 00 00", &st);
+    CHECK(st.lx == 128 && st.ly == 191 && st.rx == 128 && st.ry == 128,
+          "left stick Y inverted, got %d,%d %d,%d", st.lx, st.ly, st.rx, st.ry);
+
+    int status = parse_switch2("03 91 00 0a 00 04 00 00 09 00 00 00", &st);
+    CHECK(status == PAD_PARSE_STATUS, "a command reply (0x03) must not be read as input, got %d", status);
+}
+
 int main(void)
 {
     test_driver_table();
@@ -888,6 +962,7 @@ int main(void)
     test_pad_stick_cal_fullRangePad_keepsItsScaleAfterOnePush();
     test_pad_stick_cal_movedWhileConnecting_keepsTheMiddle();
     test_switchPro_handshakeReply_isStatus();
+    test_switch2_pro_usb();
     replay("DualShock 4", pad_driver_lookup(0x054c, 0x05c4), k_ds4, sizeof(k_ds4) / sizeof(k_ds4[0]));
     replay("8BitDo Ultimate 2C", pad_driver_for_xinput_class(0x2dc8, 0x3106), k_8bitdo, sizeof(k_8bitdo) / sizeof(k_8bitdo[0]));
 

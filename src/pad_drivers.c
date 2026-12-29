@@ -200,6 +200,15 @@ static int parse_switch_pro_usb(const uint8_t *data, size_t len, pad_state_t *st
     return usb_parse_input_report(CTRL_NINTENDO_SWITCH_PRO, data, len, st);
 }
 
+/* Switch 2 Pro Controller USB: input is report 0x09 (REPORT_PRO) on the vendor bulk interface.
+ * The interface also carries command replies (first byte 0x01/0x03/0x0c...) from the init sequence;
+ * those are status, not input, and must not fall through to the generic HID layout. */
+static int parse_switch2_usb(const uint8_t *data, size_t len, pad_state_t *st)
+{
+    if (len > 0 && data[0] != 0x09) return PAD_PARSE_STATUS;
+    return usb_parse_input_report(CTRL_NINTENDO_SWITCH2, data, len, st);
+}
+
 /* Recognised by VID/PID. Exact entries must come before the vendor-wide (pid 0) entry of
  * the same vendor: the first match wins. */
 static const pad_driver_t k_drivers[] = {
@@ -209,6 +218,10 @@ static const pad_driver_t k_drivers[] = {
     { 0x057e, 0x2017, "Nintendo NSO Controller (USB)",  CTRL_NINTENDO_SWITCH_PRO, WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL, parse_switch_pro_usb, NULL },
     { 0x057e, 0x2019, "Nintendo NSO Controller (USB)",  CTRL_NINTENDO_SWITCH_PRO, WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL, parse_switch_pro_usb, NULL },
     { 0x057e, 0x201a, "Nintendo NSO Controller (USB)",  CTRL_NINTENDO_SWITCH_PRO, WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL, parse_switch_pro_usb, NULL },
+    /* Switch 2 Pro Controller: a USB composite pad whose gamepad is the vendor-specific bulk
+     * interface (1), not the HID one (0). Needs its own init sequence on bulk OUT (usb_hotplug.c)
+     * to stream report 0x09. Sticks are 12-bit, calibrated from its own reports like the Switch Pro. */
+    { 0x057e, 0x2069, "Nintendo Switch 2 Pro (USB)",    CTRL_NINTENDO_SWITCH2, WIRED, 0, PADDRV_SLOW_START | PADDRV_STICK_CAL | PADDRV_USB_IFACE1, parse_switch2_usb, NULL },
 
     /* Sony */
     { 0x054c, 0x05c4, "Sony DualShock 4 (USB)",         CTRL_SONY_DS4, WIRED, 0, 0, NULL,

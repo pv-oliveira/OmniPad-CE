@@ -11,7 +11,7 @@
 OmniPad CE is developed and maintained by a solo developer.
 - **Currently on the developer's physical test bench:** **Machenike G5 Pro Max SE** (tested with both its 2.4GHz USB Dongle and direct USB-C cable).
 - **Verified by community testers on FW 13.60:** DualShock 4 (USB cable, `054c:05c4`), 8BitDo Ultimate 2C Wireless (2.4GHz dongle and USB-C cable, `2dc8:3106`).
-- **Not yet physically tested on bench:** Xbox One, Xbox 360, Switch Pro.
+- **Not yet physically tested on bench:** Xbox One, Xbox 360, Switch Pro, Switch 2 Pro (USB).
 - **How support was built:** Decoders and handshakes were engineered from official USB HID/XInput/GIP documentation, open-source references, and verified via automated test suites (`tests/test_parsers.c`).
 - **Community Call for Help:** Because the developer is actively working to acquire real Xbox and PS4 controllers for physical verification, these profiles are currently classified as **EXPERIMENTAL**. If you test with physical hardware, your feedback, bug reports, and logs are deeply valued!
 
@@ -33,6 +33,7 @@ All peripherals in this table connect directly to any USB-A or USB-C port on the
 | **XIM4** | USB Cable (shows up as `0f0d:0066`, Horipad 4 FPS Plus) | 🟢 **Verified on PS5 Hardware (community)** | Read by the DualShock 4 parser. Confirmed by a contributor on FW 12.00 (1 Dec). |
 | **Sony DualShock 3 (PS3)** | Mini-USB Cable (`054c:0268`) | 🟢 **Verified on PS5 Hardware** | Started by reading feature reports `0xF2` and `0xF5` and writing `0xF4`; analog L2/R2. Tested on FW 13.60 (9 Dec). *(No Bluetooth)*. |
 | **Nintendo Switch Pro Controller** | USB-C Cable (`057e:2009`) | 🟢 **Verified on PS5 Hardware (community)** | 3-step USB activation handshake implemented. Handshake reply `0x81` is ignored so it never corrupts input or calibration; sticks are calibrated from real input reports and confirmed reaching full range on FW 12.20 (issue #29, report `4HYB`). |
+| **Nintendo Switch 2 Pro Controller** | USB-C Cable (`057e:2069`) | 🟡 **Experimental (Spec-Implemented)** | A composite device that streams on its vendor bulk interface (MI_01), not the HID one; OmniPad claims interface 1, runs SDL's command/init sequence, selects report format `0x09` and decodes it. Earlier firmware saw only its audio interface and reported it as a headset. USB only for now — its Bluetooth is proprietary (BLE) and not yet supported. Not yet tested on a console. |
 | **8BitDo USB Wireless Adapter 2 with a DualShock 4** | USB adapter (`2dc8:3107`, then `054c:05c4`) | 🟢 **Verified on PS5 Hardware** | Idle it shows as `2dc8:3107`, which OmniPad leaves alone. When the DS4 connects it turns into a USB DS4. |
 | **8BitDo USB Wireless Adapter 2 with a Joy-Con** | USB adapter | ❌ **Not supported** | On a PS5 the adapter stayed in its idle mode (`2dc8:3107`) and never offered a controller (report UK5P). It also takes only one Joy-Con at a time. Connect Joy-Cons over Bluetooth instead, as a pair. |
 | **8BitDo Wireless USB Adapter (v1, or v2 with other controllers)** | USB 2.4G Dongle (`2dc8:*`) | 🟡 **Experimental (Spec-Implemented)** | Bridges controllers into standard USB HID/XInput. |

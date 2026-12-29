@@ -180,6 +180,51 @@ int usb_parse_input_report(usb_controller_type_t type, const uint8_t *data, size
         return 1;
     }
 
+    case CTRL_NINTENDO_SWITCH2: {
+        /* Switch 2 Pro Controller report 0x09 (REPORT_PRO) over the vendor bulk interface.
+         * Byte layout from SDL's SDL_hidapi_switch2.c HandleSwitchProState: [3] right side,
+         * [4] left side + d-pad, [5] system and extra buttons; sticks 12-bit packed at [6..11],
+         * same packing as the Switch Pro above. Buttons map by physical position to a DualSense.
+         * ZL/ZR are digital on the Pro 2 (analog triggers only on the GameCube pad). */
+        if (len < 12 || data[0] != 0x09) return 0;
+        uint8_t b3 = data[3], b4 = data[4], b5 = data[5];
+
+        if (b3 & 0x01) st->buttons |= PAD_BTN_CROSS;     /* B (bottom) */
+        if (b3 & 0x02) st->buttons |= PAD_BTN_CIRCLE;    /* A (right) */
+        if (b3 & 0x04) st->buttons |= PAD_BTN_SQUARE;    /* Y (left) */
+        if (b3 & 0x08) st->buttons |= PAD_BTN_TRIANGLE;  /* X (top) */
+        if (b3 & 0x10) st->buttons |= PAD_BTN_R1;        /* R */
+        if (b3 & 0x20) { st->buttons |= PAD_BTN_R2; st->r2 = 255; }  /* ZR */
+        if (b3 & 0x40) st->buttons |= PAD_BTN_OPTIONS;   /* + */
+        if (b3 & 0x80) st->buttons |= PAD_BTN_R3;
+
+        if (b4 & 0x01) st->buttons |= PAD_DPAD_DOWN;
+        if (b4 & 0x02) st->buttons |= PAD_DPAD_RIGHT;
+        if (b4 & 0x04) st->buttons |= PAD_DPAD_LEFT;
+        if (b4 & 0x08) st->buttons |= PAD_DPAD_UP;
+        if (b4 & 0x10) st->buttons |= PAD_BTN_L1;        /* L */
+        if (b4 & 0x20) { st->buttons |= PAD_BTN_L2; st->l2 = 255; }  /* ZL */
+        if (b4 & 0x40) st->buttons |= PAD_BTN_SHARE;     /* - */
+        if (b4 & 0x80) st->buttons |= PAD_BTN_L3;
+
+        if (b5 & 0x01) st->buttons |= PAD_BTN_PS;        /* Home */
+        if (b5 & 0x02) st->buttons |= PAD_BTN_TOUCHPAD;  /* Capture */
+        /* b5 0x04 GR paddle, 0x08 GL paddle, 0x10 C button: no DualSense equivalent, left unmapped */
+
+        uint16_t raw_lx = (uint16_t)(data[6] | ((data[7] & 0x0F) << 8));
+        uint16_t raw_ly = (uint16_t)((data[7] >> 4) | (data[8] << 4));
+        uint16_t raw_rx = (uint16_t)(data[9] | ((data[10] & 0x0F) << 8));
+        uint16_t raw_ry = (uint16_t)((data[10] >> 4) | (data[11] << 4));
+
+        uint8_t ly_u8 = (uint8_t)(raw_ly >> 4);
+        uint8_t ry_u8 = (uint8_t)(raw_ry >> 4);
+        st->lx = (uint8_t)(raw_lx >> 4);
+        st->ly = (ly_u8 == 128) ? 128 : (uint8_t)(255 - ly_u8);
+        st->rx = (uint8_t)(raw_rx >> 4);
+        st->ry = (ry_u8 == 128) ? 128 : (uint8_t)(255 - ry_u8);
+        return 1;
+    }
+
     case CTRL_SONY_DS4: {
         /* Standard DS4 USB report: report ID 0x01, sticks at offsets 1..4. The 8BitDo adapter
          * mixes in reports with other first bytes; read as buttons, they pressed arrows and face
